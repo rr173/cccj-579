@@ -234,6 +234,19 @@ def open(name=None, mode="rb", fileobj=None):
     return RPMFile(name, mode, fileobj)
 
 
+from .select_export import (  # noqa: E402
+    export_selected_to_tar,
+    ExportError,
+    RpmFormatError,
+    ManifestError,
+    CpioFormatError,
+    GzipFormatError,
+    TruncatedPayloadError,
+    ConsistencyError,
+    UnsupportedFeatureError,
+)
+
+
 def main():
     print(sys.argv[1])
     with open(sys.argv[1]) as rpm:
