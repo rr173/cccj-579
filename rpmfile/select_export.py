@@ -787,6 +787,159 @@ class _SliceReader:
         pass
 
 
+def cross_validate_directory(directory, payload_entries, payload_groups):
+    """Cross validate the parsed RPM header directory against the CPIO payload.
+
+    *directory* is an :class:`_HeaderDirectory`, *payload_entries* maps
+    canonical absolute path to a :class:`_CpioEntry` and *payload_groups*
+    maps a ``(devmajor, devminor, inode)`` identity to the entries sharing it.
+
+    Path sets (files and directories), per-path kind/permission/size, hard-link
+    identity, group membership, ``nlink`` counts and the single-body rule are
+    all checked.  Any contradiction raises an :class:`ExportError` subclass.
+    """
+    # Path sets must match exactly, including directories.  The payload
+    # root "." maps to "/" and is implicit in every package, so it is excluded
+    # from the cross-check rather than required in the header.
+    header_paths = (set(directory.records) | directory.header_dirs) - {"/"}
+    payload_paths = set(payload_entries) - {"/"}
+    if header_paths != payload_paths:
+        missing = sorted(header_paths - payload_paths)
+        extra = sorted(payload_paths - header_paths)
+        detail = []
+        if missing:
+            detail.append("missing from payload: %s" % ", ".join(missing[:5]))
+        if extra:
+            detail.append("unknown to header: %s" % ", ".join(extra[:5]))
+        raise ConsistencyError(
+            "header directory and payload path sets differ (%s)"
+            % "; ".join(detail),
+            path=(missing or extra or [""])[0],
+        )
+
+    # Every payload directory must be a directory in the header directory
+    # set; every header directory must be present with the same kind.
+    for canon in directory.header_dirs:
+        pentry = payload_entries[canon]
+        if pentry.kind != "dir":
+            raise ConsistencyError(
+                "header lists %s as directory but payload disagrees" % canon,
+                path=canon,
+            )
+    for pentry in payload_entries.values():
+        if (
+            pentry.kind == "dir"
+            and pentry.path != "/"
+            and pentry.path not in directory.header_dirs
+        ):
+            raise ConsistencyError(
+                "payload directory missing from header directory",
+                path=pentry.path,
+            )
+
+    # Per-path agreement for regular files and hard-link validation.
+    for canon, hrec in directory.records.items():
+        pentry = payload_entries[canon]
+        if hrec["kind"] != pentry.kind:
+            raise ConsistencyError(
+                "kind mismatch (header=%s payload=%s)"
+                % (hrec["kind"], pentry.kind),
+                path=canon,
+            )
+        if hrec["mode"] != pentry.mode:
+            raise ConsistencyError(
+                "permission mismatch (header=%o payload=%o)"
+                % (hrec["mode"], pentry.mode),
+                path=canon,
+            )
+        # For body-holding records the stored size must equal the logical
+        # size declared in the header; placeholders legitimately store 0.
+        if pentry.has_body and hrec["size"] != pentry.size:
+            raise ConsistencyError(
+                "logical size mismatch (header=%d payload=%d)"
+                % (hrec["size"], pentry.size),
+                path=canon,
+            )
+        if (*hrec["dev"], hrec["ino"]) != (*pentry.dev, pentry.ino):
+            raise ConsistencyError(
+                "hard-link identity mismatch between header and payload",
+                path=canon,
+            )
+
+    # Group rules: membership counts, single non-empty body, body size.
+    for key, members in payload_groups.items():
+        regs = [m for m in members if m.kind == "reg"]
+        dirs = [m for m in members if m.kind == "dir"]
+        if regs and dirs:
+            raise ConsistencyError(
+                "hard-link id mixes regular files and directories",
+                path=members[0].path,
+            )
+        if not regs:
+            continue
+        nlink = regs[0].nlink
+        for m in regs:
+            if m.nlink != nlink:
+                raise ConsistencyError(
+                    "nlink disagrees within hard-link group", path=m.path
+                )
+        if nlink != len(regs):
+            raise ConsistencyError(
+                "nlink %d does not match group size %d" % (nlink, len(regs)),
+                path=regs[0].path,
+            )
+        # Logical size comes from the header directory, identical for the
+        # whole group (already compared per-path above).
+        logical = directory.records[regs[0].path]["size"]
+        for m in regs:
+            if directory.records[m.path]["size"] != logical:
+                raise ConsistencyError(
+                    "logical size disagreement within hard-link group",
+                    path=m.path,
+                )
+        # In newc, non-holders are placeholders: their on-disk record size
+        # must be zero even though the logical size is non-zero.
+        bodies = [m for m in regs if m.has_body]
+        if logical == 0:
+            if bodies:
+                raise ConsistencyError(
+                    "all-empty hard-link group carries a non-empty body",
+                    path=bodies[0].path,
+                )
+        else:
+            if len(bodies) != 1:
+                raise ConsistencyError(
+                    "hard-link group must contain exactly one body, found %d"
+                    % len(bodies),
+                    path=regs[0].path,
+                )
+            holder = bodies[0]
+            # The holder stores exactly the declared logical size.
+            if holder.size != logical:
+                raise ConsistencyError(
+                    "stored body size %d does not match logical size %d"
+                    % (holder.size, logical),
+                    path=holder.path,
+                )
+            for m in regs:
+                if m is not holder and m.size != 0:
+                    raise ConsistencyError(
+                        "hard-link placeholder must be empty", path=m.path
+                    )
+        # Header grouping must coincide with payload grouping.
+        hgroup = {
+            p
+            for p, r in directory.records.items()
+            if (*r["dev"], r["ino"]) == key and r["kind"] == "reg"
+        }
+        pgroup = {m.path for m in regs}
+        if hgroup != pgroup:
+            raise ConsistencyError(
+                "header and payload disagree on hard-link membership",
+                path=regs[0].path,
+            )
+
+
 def _open_source(rpm, fileobj):
     if fileobj is not None:
         if rpm is not None:
@@ -894,146 +1047,8 @@ def export_selected_to_tar(rpm=None, paths=None, output=None, *, fileobj=None):
             payload_groups.setdefault((*entry.dev, entry.ino), []).append(entry)
         _drain_nul_padding(reader)
 
-        # Path sets must match exactly, including directories.  The payload
-        # root "." maps to "/" and is implicit in every package, so it is
-        # excluded from the cross-check rather than required in the header.
-        header_paths = (set(directory.records) | directory.header_dirs) - {"/"}
-        payload_paths = set(payload_entries) - {"/"}
-        if header_paths != payload_paths:
-            missing = sorted(header_paths - payload_paths)
-            extra = sorted(payload_paths - header_paths)
-            detail = []
-            if missing:
-                detail.append("missing from payload: %s" % ", ".join(missing[:5]))
-            if extra:
-                detail.append("unknown to header: %s" % ", ".join(extra[:5]))
-            raise ConsistencyError(
-                "header directory and payload path sets differ (%s)"
-                % "; ".join(detail),
-                path=(missing or extra or [""])[0],
-            )
-
-        # Every payload directory must be a directory in the header directory
-        # set; every header directory must be present with the same kind.
-        for canon in directory.header_dirs:
-            pentry = payload_entries[canon]
-            if pentry.kind != "dir":
-                raise ConsistencyError(
-                    "header lists %s as directory but payload disagrees" % canon,
-                    path=canon,
-                )
-        for pentry in payload_entries.values():
-            if (
-                pentry.kind == "dir"
-                and pentry.path != "/"
-                and pentry.path not in directory.header_dirs
-            ):
-                raise ConsistencyError(
-                    "payload directory missing from header directory",
-                    path=pentry.path,
-                )
-
-        # Per-path agreement for regular files and hard-link validation.
-        for canon, hrec in directory.records.items():
-            pentry = payload_entries[canon]
-            if hrec["kind"] != pentry.kind:
-                raise ConsistencyError(
-                    "kind mismatch (header=%s payload=%s)"
-                    % (hrec["kind"], pentry.kind),
-                    path=canon,
-                )
-            if hrec["mode"] != pentry.mode:
-                raise ConsistencyError(
-                    "permission mismatch (header=%o payload=%o)"
-                    % (hrec["mode"], pentry.mode),
-                    path=canon,
-                )
-            # For body-holding records the stored size must equal the logical
-            # size declared in the header; placeholders legitimately store 0.
-            if pentry.has_body and hrec["size"] != pentry.size:
-                raise ConsistencyError(
-                    "logical size mismatch (header=%d payload=%d)"
-                    % (hrec["size"], pentry.size),
-                    path=canon,
-                )
-            if (*hrec["dev"], hrec["ino"]) != (*pentry.dev, pentry.ino):
-                raise ConsistencyError(
-                    "hard-link identity mismatch between header and payload",
-                    path=canon,
-                )
-
-        # Group rules: membership counts, single non-empty body, body size.
-        for key, members in payload_groups.items():
-            regs = [m for m in members if m.kind == "reg"]
-            dirs = [m for m in members if m.kind == "dir"]
-            if regs and dirs:
-                raise ConsistencyError(
-                    "hard-link id mixes regular files and directories",
-                    path=members[0].path,
-                )
-            if not regs:
-                continue
-            nlink = regs[0].nlink
-            for m in regs:
-                if m.nlink != nlink:
-                    raise ConsistencyError(
-                        "nlink disagrees within hard-link group", path=m.path
-                    )
-            if nlink != len(regs):
-                raise ConsistencyError(
-                    "nlink %d does not match group size %d" % (nlink, len(regs)),
-                    path=regs[0].path,
-                )
-            # Logical size comes from the header directory, identical for the
-            # whole group (already compared per-path above).
-            logical = directory.records[regs[0].path]["size"]
-            for m in regs:
-                if directory.records[m.path]["size"] != logical:
-                    raise ConsistencyError(
-                        "logical size disagreement within hard-link group",
-                        path=m.path,
-                    )
-            # In newc, non-holders are placeholders: their on-disk record size
-            # must be zero even though the logical size is non-zero.
-            bodies = [m for m in regs if m.has_body]
-            if logical == 0:
-                if bodies:
-                    raise ConsistencyError(
-                        "all-empty hard-link group carries a non-empty body",
-                        path=bodies[0].path,
-                    )
-            else:
-                if len(bodies) != 1:
-                    raise ConsistencyError(
-                        "hard-link group must contain exactly one body, found %d"
-                        % len(bodies),
-                        path=regs[0].path,
-                    )
-                holder = bodies[0]
-                # The holder stores exactly the declared logical size.
-                if holder.size != logical:
-                    raise ConsistencyError(
-                        "stored body size %d does not match logical size %d"
-                        % (holder.size, logical),
-                        path=holder.path,
-                    )
-                for m in regs:
-                    if m is not holder and m.size != 0:
-                        raise ConsistencyError(
-                            "hard-link placeholder must be empty", path=m.path
-                        )
-            # Header grouping must coincide with payload grouping.
-            hgroup = {
-                p
-                for p, r in directory.records.items()
-                if (*r["dev"], r["ino"]) == key and r["kind"] == "reg"
-            }
-            pgroup = {m.path for m in regs}
-            if hgroup != pgroup:
-                raise ConsistencyError(
-                    "header and payload disagree on hard-link membership",
-                    path=regs[0].path,
-                )
+        # Full cross validation of the header directory against the payload.
+        cross_validate_directory(directory, payload_entries, payload_groups)
 
         # Which hard-link groups back the selected paths? Only the non-empty
         # groups have a body to spool; logical size comes from the header,

@@ -258,6 +258,15 @@ from .rpm_delta import (  # noqa: E402
     OldRpmMismatchError,
 )
 
+from .payload_index import (  # noqa: E402
+    build_payload_index,
+    open_payload_index,
+    PayloadIndex,
+    PayloadIndexError,
+    IndexFormatError,
+    RPMNotFoundError,
+)
+
 
 def main():
     print(sys.argv[1])
