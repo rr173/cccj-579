@@ -246,6 +246,18 @@ from .select_export import (  # noqa: E402
     UnsupportedFeatureError,
 )
 
+from .rpm_delta import (  # noqa: E402
+    create_rpm_delta,
+    apply_rpm_delta,
+    DeltaError,
+    DeltaFormatError,
+    DeltaTruncatedError,
+    DeltaChecksumError,
+    SourceUnavailableError,
+    PathConflictError,
+    OldRpmMismatchError,
+)
+
 
 def main():
     print(sys.argv[1])

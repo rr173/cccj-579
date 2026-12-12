@@ -42,6 +42,39 @@ with rpmfile.open('file.rpm') as rpm:
         print(member)
 ```
 
+## Binary RPM deltas
+
+For air-gapped workstations that cache one RPM and should not receive a full
+new package on every release, `rpmfile` can build a small, self-contained
+binary delta from the cached (old) RPM to the new RPM, and reconstruct the
+complete new payload tree from only the cached RPM plus that delta.
+
+Inputs must use a single gzip member wrapping a `newc` CPIO payload that
+contains only directories and regular files. Nothing in the payload is
+executed.
+
+```python
+import rpmfile
+
+# Publisher side: both RPMs are local.
+rpmfile.create_rpm_delta("app-1.0.rpm", "app-2.0.rpm", "app-1-to-2.delta")
+
+# Workstation side: target_dir must not exist yet. The tree is built in a
+# sibling temporary directory and published atomically, so a failure never
+# leaves a half-written tree at the target.
+rpmfile.apply_rpm_delta("app-1.0.rpm", "app-1-to-2.delta", "app-2.0-tree")
+```
+
+File bodies are content addressed by SHA-256. COPY instructions reference
+content (not paths), so renames, payload reordering and hard-link changes
+cost nothing beyond the manifest; unchanged byte ranges are reused and only
+genuinely new bytes travel in the delta. Distinct, typed errors are raised
+for truncation (`DeltaTruncatedError`), checksum failure
+(`DeltaChecksumError`), old bytes the cached package cannot supply
+(`SourceUnavailableError`), conflicting target paths (`PathConflictError`)
+and a cached old RPM that is not byte-identical to the publisher's
+(`OldRpmMismatchError`).
+
 ## Command line usage
 
 You can use `rpmfile` via it's module invocation or via `rpmfile` command if
